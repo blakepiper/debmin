@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Isolated integration checks; never installs packages or touches the live home."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib/blix-settings"))
+import core
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, **kwargs)
+
+
+class Sandbox(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="minarch-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.commands = self.base / "bin"
+        self.commands.mkdir()
+        self.env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
+                        XDG_STATE_HOME=str(self.home / ".local/state"), XDG_RUNTIME_DIR=str(self.base),
+                        PATH=str(self.commands) + ":" + os.environ["PATH"])
+
+    def command(self, name, body):
+        path = self.commands / name
+        path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body)
+        path.chmod(0o755)
+
+
+class TerminalShell(Sandbox):
+    def test_preserved_bashrc_and_existing_blesh(self):
+        ble = self.base / "ble.sh"
+        ble.write_text('BLE_VERSION=test\nprintf "loaded\\n"\n'
+                       'ble-attach() { printf "attached\\n"; }\n')
+        rc = self.base / "st.bashrc"
+        rc.write_text((ROOT / "config/st/bashrc").read_text().replace(
+            "/usr/share/blesh/ble.sh", str(ble)))
+        for existing in (False, True):
+            with self.subTest(existing_blesh=existing):
+                user_rc = 'PS1="custom> "\nalias retained="echo retained"\n'
+                if existing:
+                    user_rc += f'source "{ble}"\nble-attach\n'
+                (self.home / ".bashrc").write_text(user_rc)
+                result = run(["bash", "--noprofile", "--rcfile", str(rc), "-ic",
+                              'printf "%s\\n" "$PS1"; retained'], env=self.env)
+                self.assertEqual(result.stdout.splitlines(),
+                                 ["loaded", "attached", "custom> ", "retained"])
+                self.assertEqual((self.home / ".bashrc").read_text(), user_rc)
+
+    def test_missing_user_bashrc_and_noninteractive_guard(self):
+        ble = self.base / "ble.sh"
+        ble.write_text('BLE_VERSION=test\nble-attach() { echo attached; }\n')
+        rc = self.base / "st.bashrc"
+        rc.write_text((ROOT / "config/st/bashrc").read_text().replace(
+            "/usr/share/blesh/ble.sh", str(ble)))
+        result = run(["bash", "--noprofile", "--rcfile", str(rc), "-ic", ":"], env=self.env)
+        self.assertEqual(result.stdout.strip(), "attached")
+        result = run(["bash", "-c", 'source "$1"', "test", str(rc)], env=self.env)
+        self.assertEqual(result.stdout, "")
+
+
+class ConfigSafety(Sandbox):
+    def install(self, source, target, replace=False):
+        return run(["bash", "-c", 'source "$1"; install_config "$2" "$3"', "test",
+                    str(ROOT / "install/common.sh"), str(source), str(target)],
+                   env=dict(self.env, REPLACE_CONFIG=str(replace).lower()))
+
+    def test_copy_preserve_backup_and_rerun(self):
+        source = self.base / "source"
+        source.mkdir()
+        (source / ".hidden").write_text("dotfile")
+        (source / "settings.conf").write_text("upstream")
+        target = self.home / "config with spaces/example"
+        self.install(source, target)
+        self.assertEqual((target / ".hidden").read_text(), "dotfile")
+        (target / "settings.conf").write_text("user")
+        self.install(source, target)
+        self.assertEqual((target / "settings.conf").read_text(), "user")
+        self.install(source, target, replace=True)
+        backups = list(target.parent.glob("example.backup.*/original/settings.conf"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), "user")
+        self.install(source, target, replace=True)
+        self.assertEqual(len(list(target.parent.glob("example.backup.*"))), 1)
+        self.assertFalse(list(target.parent.glob(".minarch-stage.*")))
+
+    def test_dangling_symlink_and_file(self):
+        source = self.base / "source"
+        source.write_text("new")
+        target = self.home / "config"
+        target.symlink_to(self.home / "absent")
+        self.install(source, target)
+        self.assertTrue(target.is_symlink())
+        self.install(source, target, replace=True)
+        backup = next(self.home.glob("config.backup.*/original"))
+        self.assertTrue(backup.is_symlink())
+        self.assertEqual(target.read_text(), "new")
+
+    def test_matching_helper_contents_with_wrong_mode(self):
+        source = ROOT / "bin/minarch-lock"
+        target = self.home / "minarch-lock"
+        target.write_bytes(source.read_bytes())
+        target.chmod(0o644)
+        self.assertIn("Preserved:", self.install(source, target).stdout)
+        self.install(source, target, replace=True)
+        self.assertEqual(target.stat().st_mode, source.stat().st_mode)
+        backup = next(self.home.glob("minarch-lock.backup.*/original"))
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o644)
+        self.assertIn("Unchanged:", self.install(source, target, replace=True).stdout)
+
+    def test_complete_user_seed(self):
+        data_home = self.home / "data with spaces"
+        self.env["XDG_DATA_HOME"] = str(data_home)
+        run([str(ROOT / "install.sh"), "--config-only"], env=self.env)
+        run([str(ROOT / "install.sh"), "--config-only"], env=self.env)
+        self.assertTrue((self.home / ".xinitrc").is_file())
+        self.assertEqual((self.home / ".config/gtk-3.0/settings.ini").read_bytes(),
+                         (ROOT / "config/gtk-3.0/settings.ini").read_bytes())
+        self.assertTrue((self.home / ".local/bin/minarch-hardware-hotplug").stat().st_mode & 0o111)
+        self.assertTrue((self.home / ".local/bin/xsecurelock-without-picom").stat().st_mode & 0o111)
+        self.assertTrue((self.home / ".local/lib/clipmenu-text-probe/xsel").stat().st_mode & 0o111)
+        self.assertTrue((self.home / ".config/picom/picom.conf").is_file())
+        self.assertTrue((self.home / ".config/minarch/hardware.conf").is_file())
+        self.assertIn("inode/directory=thunar.desktop", (self.home / ".config/mimeapps.list").read_text())
+        dunst = self.home / ".config/systemd/user/dunst.service.d/50-minarch-session.conf"
+        self.assertIn("PartOf=minarch-session.target", dunst.read_text())
+        self.assertTrue((self.home / ".config/fastfetch/config.jsonc").is_file())
+        launcher = self.home / ".local/bin/blix-settings"
+        self.assertTrue((data_home / "minarch/blix-settings/main.py").is_file())
+        self.assertIn("--demo", run([str(launcher), "--help"], env=self.env).stdout)
+        runtime = self.home / ".local/bin/blix-settings-apply"
+        env = dict(self.env, PATH=str(runtime.parent) + ":" + self.env["PATH"])
+        generated = Path(run([str(runtime), "prepare-picom"], env=env).stdout.strip())
+        self.assertIn("opacity-override = true", generated.read_text())
+        result = run(["bash", "--noprofile", "--rcfile", str(self.home / ".bashrc"), "-ic",
+                      'printenv EDITOR VISUAL'], env=self.env)
+        self.assertEqual(result.stdout.splitlines(), ["vim", "vim"])
+        self.assertFalse(list(self.home.rglob("*.backup.*")))
+
+
+class ConfigPaths(Sandbox):
+    def test_installed_picom_launcher_uses_config_home_with_spaces(self):
+        custom = self.home / 'custom config'
+        self.env['XDG_CONFIG_HOME'] = str(custom)
+        run([str(ROOT / 'install.sh'), '--config-only'], env=self.env)
+        unit = (custom / 'systemd/user/minarch-picom.service').read_text()
+        launcher = next(line.removeprefix('ExecStart=') for line in unit.splitlines()
+                        if line.startswith('ExecStart=')).replace('%h', str(self.home))
+        self.command('picom', 'printf "%s\\n" "$@"\n')
+        result = run([launcher], env=self.env)
+        self.assertEqual(result.stdout.splitlines(), ['--config', str(custom / 'picom/picom.conf')])
+        self.assertTrue((custom / 'picom/picom.conf').is_file())
+        env = dict(self.env)
+        env.pop('XDG_CONFIG_HOME')
+        result = run([launcher], env=env)
+        self.assertEqual(result.stdout.splitlines(), ['--config', str(self.home / '.config/picom/picom.conf')])
+
+
+class RetiredFiles(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.base / 'repo'
+        (self.repo / 'install').mkdir(parents=True)
+        self.original = b'old managed helper\n'
+        digest = hashlib.sha256(self.original).hexdigest()
+        (self.repo / 'install/retired-files').write_text(f'home .local/bin/dev {digest}\n')
+        self.target = self.home / '.local/bin/dev'
+        self.target.parent.mkdir(parents=True)
+
+    def migrate(self):
+        return run(['bash', '-euo', 'pipefail', '-c', '''
+source "$1/install/common.sh"
+source "$1/install/migrations.sh"
+ROOT=$2
+cleanup_retired
+''', 'test', str(ROOT), str(self.repo)], env=self.env)
+
+    def test_matching_file_retired_with_backup_and_idempotent_rerun(self):
+        self.target.write_bytes(self.original)
+        self.migrate()
+        self.assertFalse(self.target.exists())
+        backups = list(self.target.parent.glob('dev.retired.*/original'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), self.original)
+        self.migrate()
+        self.assertEqual(len(list(self.target.parent.glob('dev.retired.*'))), 1)
+
+    def test_modified_files_directories_and_symlinks_are_preserved(self):
+        self.target.write_text('my own helper\n')
+        self.assertIn('modified or unknown', self.migrate().stdout)
+        self.assertEqual(self.target.read_text(), 'my own helper\n')
+        self.target.unlink()
+        self.target.mkdir()
+        self.migrate()
+        self.assertTrue(self.target.is_dir())
+        self.target.rmdir()
+        outside = self.base / 'outside'
+        outside.write_bytes(self.original)
+        self.target.symlink_to(outside)
+        self.migrate()
+        self.assertTrue(self.target.is_symlink())
+        self.assertEqual(outside.read_bytes(), self.original)
+        self.target.unlink()
+        self.target.parent.rmdir()
+        external_dir = self.base / 'external bin'
+        external_dir.mkdir()
+        (external_dir / 'dev').write_bytes(self.original)
+        self.target.parent.symlink_to(external_dir, target_is_directory=True)
+        self.migrate()
+        self.assertEqual(self.target.read_bytes(), self.original)
+        self.assertFalse(list(self.home.rglob('*.retired.*')))
+
+    def test_cleanup_requires_explicit_installer_flag(self):
+        old_config = self.home / '.config/tmux/tmux.conf'
+        old_config.parent.mkdir(parents=True)
+        old_config.write_text('set -g mouse on\n')
+        run([str(ROOT / 'install.sh'), '--config-only'], env=self.env)
+        self.assertTrue(old_config.exists())
+        run([str(ROOT / 'install.sh'), '--config-only', '--cleanup-retired'], env=self.env)
+        self.assertFalse(old_config.exists())
+        backup = next(old_config.parent.glob('tmux.conf.retired.*/original'))
+        self.assertEqual(backup.read_text(), 'set -g mouse on\n')
+
+
+class HardwareProfile(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.env.update(DISPLAY=':88', XDG_DATA_HOME=str(self.base / 'data'))
+        self.calls = self.base / 'hardware-calls'
+        self.outputs = self.base / 'outputs'
+        self.env.update(TEST_CALLS=str(self.calls), TEST_OUTPUTS=str(self.outputs))
+        self.profile = self.home / '.config/minarch/hardware.conf'
+        self.profile.parent.mkdir(parents=True)
+        self.profile.write_text('''keyboard_name='Board [rev.2]'
+keyboard_vendor=abcd
+keyboard_product=1234
+keyboard_layout=gb
+keyboard_options=(altwin:swap_alt_win)
+keyboard_interfaces=1
+mirror_output=DP-3
+mirror_source=eDP-2
+mirror_mode=2560x1440
+mirror_rate=75
+''')
+        log = self.base / 'data/xorg/Xorg.88.log'
+        log.parent.mkdir(parents=True)
+        log.write_text('''XINPUT: Adding extended input device "Board [rev.2]" (type: KEYBOARD, id 21)
+XINPUT: Adding extended input device "Board [rev.2]" (type: KEYBOARD, id 22)
+XINPUT: Adding extended input device "Board revX2" (type: KEYBOARD, id 99)
+''')
+        self.outputs.write_text('DP-3 connected\neDP-2 connected primary\n')
+        self.command('xrandr', '''
+if [[ $1 == --query ]]; then cat "$TEST_OUTPUTS"; else echo "xrandr $*" >> "$TEST_CALLS"; fi
+''')
+        self.command('setxkbmap', 'echo "setxkbmap $*" >> "$TEST_CALLS"\n')
+        self.command('xkbcomp', 'cat >/dev/null\n')
+        self.command('sleep', 'exit 0\n')
+        self.command('systemctl', 'echo "systemctl $*" >> "$TEST_CALLS"\n')
+        self.command('udevadm', '''
+if [[ $* == *subsystem-match=input* ]]; then
+  printf 'SUBSYSTEM=input\nACTION=add\nID_VENDOR_ID=abcd\nID_MODEL_ID=1234\n\n'
+  printf 'SUBSYSTEM=input\nACTION=add\nID_VENDOR_ID=ffff\nID_MODEL_ID=1234\n\n'
+fi
+if [[ $* == *subsystem-match=drm* ]]; then
+  printf 'SUBSYSTEM=drm\nACTION=change\nHOTPLUG=1\n\n'
+fi
+''')
+
+    def test_custom_keyboard_and_monitor_settings_on_startup_and_hotplug(self):
+        run([str(ROOT / 'bin/minarch-hardware-hotplug')], env=self.env)
+        rows = self.calls.read_text().splitlines()
+        keyboard = 'setxkbmap -device 22 -option  -option altwin:swap_alt_win gb -print'
+        monitor = 'xrandr --output DP-3 --mode 2560x1440 --rate 75 --same-as eDP-2'
+        self.assertEqual(rows.count(keyboard), 2)
+        self.assertEqual(rows.count(monitor), 2)
+        self.assertEqual(rows, [keyboard, monitor, keyboard, monitor,
+                                'systemctl --user try-reload-or-restart minarch-nightlight.service'])
+
+    def test_missing_source_monitor_and_disabled_features(self):
+        self.outputs.write_text('DP-3 connected\neDP-2 disconnected\n')
+        run([str(ROOT / 'bin/minarch-hardware-hotplug'), '--once'], env=self.env)
+        self.assertNotIn('xrandr', self.calls.read_text())
+        self.calls.unlink()
+        self.profile.write_text("keyboard_name=''\nmirror_output=''\n")
+        run([str(ROOT / 'bin/minarch-hardware-hotplug')], env=self.env)
+        self.assertFalse(self.calls.exists())
+        self.profile.unlink()
+        run([str(ROOT / 'bin/minarch-hardware-hotplug'), '--once'], env=self.env)
+        self.assertFalse(self.calls.exists())
+
+    def test_one_watcher_dispatches_input_and_brightness_events(self):
+        self.command('blix-settings-apply', '''
+echo "settings $*" >> "$TEST_CALLS"
+if [[ $1 == display-hotplug ]]; then exit 2; fi
+''')
+        self.command('xprop', 'echo "xprop $*" >> "$TEST_CALLS"\n')
+        self.command('udevadm', '''
+echo "udevadm $*" >> "$TEST_CALLS"
+printf 'SUBSYSTEM=input\nACTION=add\nDEVNAME=/dev/input/event12\n\n'
+printf 'SUBSYSTEM=backlight\nACTION=change\n\n'
+''')
+        run([str(ROOT / 'bin/minarch-hardware-hotplug')],
+            env=dict(self.env, MINARCH_BRIGHTNESS='backlight'))
+        rows = self.calls.read_text().splitlines()
+        watchers = [row for row in rows if row.startswith('udevadm ')]
+        self.assertEqual(len(watchers), 1)
+        self.assertIn('--subsystem-match=input', watchers[0])
+        self.assertIn('--subsystem-match=backlight', watchers[0])
+        self.assertEqual(rows.count('settings apply-input'), 1)
+        self.assertTrue(any('-set _MINARCH_BRIGHTNESS refresh' in row for row in rows))
+
+    def test_startup_forces_saved_display_and_preserves_profile_fallback(self):
+        self.command("blix-settings-apply", 'echo "settings $*" >> "$TEST_CALLS"\nexit 2\n')
+        run([str(ROOT / "bin/minarch-hardware-hotplug"), "--once"], env=self.env)
+        rows = self.calls.read_text().splitlines()
+        self.assertIn("settings display-hotplug --fresh-session", rows)
+        self.assertIn("xrandr --output DP-3 --mode 2560x1440 --rate 75 --same-as eDP-2", rows)
+
+
+class SavedDisplays(Sandbox):
+    @staticmethod
+    def display(name):
+        return {"name": name, "connected": True, "modes": {"1920x1080": ["60"]},
+                "preferred": "1920x1080"}
+
+    def test_internal_panel_mode_preserves_scaled_desktop_geometry(self):
+        output = self.display("eDP-1")
+        output.update(modes={"1920x1200": ["60.00"], "1280x800": ["59.91"]}, preferred="1920x1200")
+        plan = core.default_display([output], {"layout": "extend"})
+        self.assertEqual(core.display_args(plan), [
+            "--output", "eDP-1", "--mode", "1280x800", "--rate", "59.91",
+            "--rotate", "normal", "--transform", "none", "--pos", "0x0", "--primary",
+        ])
+
+    def test_new_outputs_follow_saved_extent_in_any_connector_order(self):
+        saved_output = self.display("HDMI-1")
+        saved = core.default_display([saved_output], {"layout": "extend"})
+        saved["outputs"][0].update(x=200, scale=1.5)
+        available = [self.display("DP-1"), saved_output, self.display("DP-2")]
+        restored = core.saved_display(available, saved)
+        self.assertEqual({item["name"]: item["x"] for item in restored["outputs"]},
+                         {"HDMI-1": 200, "DP-1": 1480, "DP-2": 3016})
+
+    def test_fresh_session_defaults_to_125_percent_zoom(self):
+        available = [self.display("HDMI-1"), self.display("DP-1")]
+        with (patch.dict(os.environ, self.env),
+              patch.object(core, "outputs", return_value=available),
+              patch.object(core, "command") as command):
+            self.assertEqual(core.apply_saved_display(fresh_session=True), 0)
+            self.assertEqual(core.apply_saved_display(), 0)
+            command.assert_called_once()
+            args = command.call_args.args
+            self.assertEqual(args.count("1536x864"), 2)
+            self.assertIn("1536x0", args)
+
+    def test_saved_mirror_preserves_scale(self):
+        available = [self.display("HDMI-1"), self.display("DP-1")]
+        saved = core.default_display(available, {"layout": "extend"})
+        saved["layout"] = "mirror"
+        for item in saved["outputs"]:
+            item.update(scale=1.5, x=0)
+        restored = core.saved_display(available, saved)
+        self.assertEqual([item["scale"] for item in restored["outputs"]], [1.5, 1.5])
+
+    def test_fresh_x_session_reapplies_cached_layout_on_same_display(self):
+        available = [self.display("HDMI-1")]
+        saved = core.default_display(available, {"layout": "extend"})
+        with (patch.dict(os.environ, dict(self.env, DISPLAY=":0")),
+              patch.object(core, "outputs", return_value=available),
+              patch.object(core, "command") as command):
+            core.Preferences().update("display", saved)
+            self.assertEqual(core.apply_saved_display(), 0)
+            self.assertEqual(core.apply_saved_display(), 0)
+            self.assertEqual(command.call_count, 1)
+            self.assertEqual(core.apply_saved_display(fresh_session=True), 0)
+            self.assertEqual(command.call_count, 2)
+            self.assertEqual(core.apply_saved_display(), 0)
+            self.assertEqual(command.call_count, 2)
+
+
+class Screenshots(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.clipboard = self.base / "clipboard"
+        self.clipboard.write_bytes(b"previous contents")
+        self.env["TEST_CLIPBOARD"] = str(self.clipboard)
+        self.command("maim", '''
+if [[ ${CANCEL:-0} != 0 ]]; then
+  echo 'Selection was cancelled by keystroke or right-click.' >&2
+  exit 1
+fi
+printf "\\211PNG\\r\\n\\032\\nexact-png-payload" > "${@: -1}"
+''')
+        self.command("xclip", 'cp -- "${@: -1}" "$TEST_CLIPBOARD"\n')
+        self.command("xprop", 'echo "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x123"\n')
+
+    def test_success_exact_clipboard_and_unique_names(self):
+        files = []
+        for mode in [[], ["--full"], ["--window"]]:
+            result = run([str(ROOT / "bin/screenshot-region"), *mode], env=self.env)
+            file = Path(result.stdout.strip())
+            self.assertTrue(file.exists())
+            self.assertEqual(file.read_bytes(), self.clipboard.read_bytes())
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            files.append(file)
+        self.assertEqual(len(set(files)), 3)
+
+    def test_cancel_preserves_clipboard(self):
+        run([str(ROOT / "bin/screenshot-region")], env=dict(self.env, CANCEL="1"))
+        self.assertEqual(self.clipboard.read_bytes(), b"previous contents")
+        self.assertEqual(list((self.home / "Pictures/Screenshots").iterdir()), [])
+
+    def test_empty_output_rejected(self):
+        self.command("maim", 'touch "${@: -1}"\n')
+        result = subprocess.run([str(ROOT / "bin/screenshot-region")], env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.clipboard.read_bytes(), b"previous contents")
+
+    def test_shortcut_reports_capture_failure_but_not_cancellation(self):
+        notifications = self.base / "notifications"
+        self.env["TEST_NOTIFICATIONS"] = str(notifications)
+        self.command("notify-send", 'printf "%s\\n" "$@" >> "$TEST_NOTIFICATIONS"\n')
+        shortcut = [str(ROOT / "bin/minarch-notify-failure"), "Screenshot failed",
+                    str(ROOT / "bin/screenshot-region")]
+        run(shortcut, env=dict(self.env, CANCEL="1"))
+        self.assertFalse(notifications.exists())
+        self.command("maim", 'echo "could not read display" >&2\nexit 1\n')
+        result = subprocess.run(shortcut, env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not read display", result.stderr)
+        self.assertEqual(notifications.read_text().splitlines()[-2:],
+                         ["Screenshot failed", "could not read display"])
+
+
+class PowerMenu(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.env["TEST_QUEUE"] = str(self.base / "queue")
+        self.env["TEST_ACTIONS"] = str(self.base / "actions")
+        self.command("dmenu", '''cat >/dev/null
+[[ -s $TEST_QUEUE ]] || exit 1
+head -1 "$TEST_QUEUE"
+sed -i '1d' "$TEST_QUEUE"
+''')
+        for name in ["minarch-lock", "systemctl", "xdotool", "xset"]:
+            self.command(name, 'printf "%s %s\\n" "$(basename "$0")" "$*" >> "$TEST_ACTIONS"\n')
+
+    def select(self, *choices):
+        (self.base / "queue").write_text("\n".join(choices) + ("\n" if choices else ""))
+        run([str(ROOT / "bin/control-menu")], env=self.env)
+        actions = self.base / "actions"
+        return actions.read_text() if actions.exists() else ""
+
+    def test_cancel_and_confirmation(self):
+        self.assertEqual(self.select(), "")
+        self.assertEqual(self.select("Reboot", "No"), "")
+        self.assertEqual(self.select("Power Off"), "")
+        self.assertIn("systemctl reboot", self.select("Reboot", "Yes"))
+
+    def test_suspend_locks_before_request(self):
+        self.assertEqual(self.select("Suspend").splitlines(), ["minarch-lock ", "systemctl suspend"])
+
+    def test_logout_native_quit_binding(self):
+        self.assertIn("xdotool key --clearmodifiers alt+shift+q", self.select("Log Out", "Yes"))
+
+
+class GreeterSetup(Sandbox):
+    def test_greeter_configuration_requires_login_and_starts_x(self):
+        config = tomllib.loads((ROOT / "etc/greetd/minarch.toml").read_text())
+        self.assertNotIn("initial_session", config)
+        self.assertEqual(config["terminal"]["vt"], 1)
+        self.assertEqual(config["default_session"]["user"], "greeter")
+        self.assertIn("--cmd /usr/bin/startx", config["default_session"]["command"])
+
+    def test_conflicting_display_manager_is_rejected(self):
+        args = ["bash", "-euc", '''
+source "$1/install/common.sh"
+source "$1/install/system.sh"
+check_greetd_conflicts
+''', "test", str(ROOT)]
+        self.command("systemctl", 'echo greetd.service\n')
+        run(args, env=self.env)
+        self.command("systemctl", 'echo lightdm.service\n')
+        result = subprocess.run(args, env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Display manager already configured: lightdm.service", result.stderr)
+
+
+class SessionStartup(Sandbox):
+    def test_requires_real_lock_inhibitor(self):
+        # Isolate .xinitrc itself too: skip host xinit hooks and sysfs battery
+        # discovery by retaining only the post-discovery session setup portion.
+        script = (ROOT / "config/session/xinitrc").read_text()
+        script = "#!/usr/bin/env bash\n" + script[script.index('if [[ -z ${XDG_SESSION_ID:-}'):]
+        session = self.base / "session"
+        session.write_text(script)
+        self.env["XDG_SESSION_ID"] = "test-session"
+        self.env['XDG_CONFIG_HOME'] = str(self.home / 'custom config')
+        self.env['XDG_DATA_HOME'] = str(self.home / 'custom data')
+        self.env.pop('XDG_CACHE_HOME', None)
+        imported = self.base / 'imported-env'
+        self.env['TEST_IMPORTED'] = str(imported)
+        self.command("systemctl", '''
+if [[ $* == *MainPID* ]]; then echo 1234; fi
+if [[ ${2:-} == import-environment ]]; then
+  printf '%s\\n' "$*" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" > "$TEST_IMPORTED"
+fi
+''')
+        self.command("busctl", "echo '{\"data\":[[[\"sleep\",\"xss-lock\",\"lock\",\"delay\",1000,1234]]]}'\n")
+        calls = self.base / "settings-calls"
+        self.env["TEST_CALLS"] = str(calls)
+        self.command("blix-settings-apply", 'echo "$*" >> "$TEST_CALLS"\n')
+        self.command("oxwm", 'echo "wm-started"\n')
+        self.assertIn("wm-started", run(["bash", str(session)], env=self.env).stdout)
+        self.assertEqual(calls.read_text().splitlines(), ["apply-session"])
+        imported_lines = imported.read_text().splitlines()
+        self.assertTrue({'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'}
+                        <= set(imported_lines[0].split()))
+        self.assertEqual(imported_lines[1:], [self.env['XDG_CONFIG_HOME'],
+                         self.env['XDG_DATA_HOME'], str(self.home / '.cache')])
+        self.command("busctl", "echo '{\"data\":[[]]}'\n")
+        self.command("systemctl", 'if [[ $* == *MainPID* ]]; then echo 1234; elif [[ $* == *is-active* ]]; then exit 1; fi\n')
+        result = subprocess.run(["bash", str(session)], env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("wm-started", result.stdout)
+
+
+class NightLight(Sandbox):
+    def test_one_shot_temperature_and_reset(self):
+        runtime = ROOT / "lib/blix-settings/main.py"
+        calls = self.base / "gamma-calls"
+        self.env["TEST_CALLS"] = str(calls)
+        self.command("gammastep", 'printf "%s\\n" "$*" >> "$TEST_CALLS"\n')
+        preferences = self.home / ".config/blix/settings.json"
+        preferences.parent.mkdir(parents=True)
+        for enabled in (True, False):
+            preferences.write_text(json.dumps({"nightlight": {"enabled": enabled, "intensity": 50}}))
+            run([sys.executable, str(runtime), "--runtime", "nightlight"],
+                env=dict(self.env, PYTHONDONTWRITEBYTECODE="1"))
+        self.assertEqual(calls.read_text().splitlines(), ["-m randr -P -O 4500", "-m randr -x"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
