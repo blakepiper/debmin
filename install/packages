@@ -3,12 +3,14 @@ curl
 git
 sudo
 dbus-user-session
+dbus-bin
 libpam-systemd
 xserver-xorg
 xserver-xorg-input-libinput
 xinit
 xauth
 xserver-xorg-core
+xserver-xorg-video-all
 x11-xserver-utils
 x11-utils
 x11-xkb-utils

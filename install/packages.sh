@@ -36,7 +36,7 @@ install_local_packages() (
   trap 'rm -rf -- "$work"' EXIT
   stamp="$STATE/builds/debmin-local"
   mkdir -p "$(dirname "$stamp")"
-  identity=$(sha256sum "$ROOT/install/packages.sh" "$ROOT/install/sources.conf" "$ROOT"/config/oxwm-patches/*.patch "$ROOT"/config/st/* | sha256sum | cut -d ' ' -f1)
+  identity=$(sha256sum "$ROOT/install/packages.sh" "$ROOT/install/sources.conf" "$ROOT"/config/oxwm-patches/*.patch "$ROOT"/config/st/* "$ROOT/tests/oxwm-config.zig" | sha256sum | cut -d ' ' -f1)
   current=$(dpkg-query -W -f='${db:Status-Status} ${Version}' debmin-local 2>/dev/null || true)
   if [[ $current == "installed 1.0+${identity:0:16}" && -f $stamp && $(cat "$stamp") == "$identity" ]] &&
      [[ -x /usr/bin/oxwm && -x /usr/bin/st && -x /usr/bin/clipmenud && -x /usr/bin/codex && -r /usr/share/blesh/ble.sh ]] &&
@@ -55,6 +55,8 @@ install_local_packages() (
   for patch_file in "$ROOT"/config/oxwm-patches/*.patch; do
     patch -d "$work/oxwm" -p1 < "$patch_file"
   done
+  cp -a "$ROOT/config/oxwm" "$work/oxwm/minarch-config"
+  cat "$ROOT/tests/oxwm-config.zig" >> "$work/oxwm/tests/lua_config_tests.zig"
   (cd "$work/oxwm"; "$zig" build -Doptimize=ReleaseSmall; "$zig" build test -Doptimize=ReleaseSmall)
   install -m755 "$work/oxwm/zig-out/bin/oxwm" "$stage/usr/bin/oxwm"
   "$stage/usr/bin/oxwm" --validate "$ROOT/config/oxwm/config.lua"
@@ -104,6 +106,7 @@ Depends: bash, libx11-6, libxft2, libxinerama1, libfontconfig1, libxext6, libxfi
 Description: Pinned locally built Debmin workstation components
 CONTROL
   dpkg-deb --root-owner-group --build "$stage" "$work/debmin-local.deb"
+  chmod 755 "$work"
   sudo apt-get install --reinstall "$work/debmin-local.deb"
   sudo fc-cache -f
   printf '%s\n' "$identity" > "$stamp"

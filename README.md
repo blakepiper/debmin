@@ -22,7 +22,7 @@ Do not run the installer as root. Use Debian 13's regular security repositories 
 - `install/packages`: Debian APT package manifest, with hardware selection for microcode, graphics and audio firmware.
 - `install/packages.sh`: pinned local builds packaged as `debmin-local` via dpkg-deb; includes all four OXWM patches, Zig 0.16.0, st 0.9.3, ble.sh, clipmenu/clipnotify, Nerd Font and official Codex. Zig, st, font and Codex downloads have SHA-256 checks. Builds run unprivileged; installation uses APT. Re-run the installer when local source pins or patches change.
 - `install/user.sh`: user configuration, application and helpers; preserves user-edited files, backs up replacements, and recognizes an unmodified Debian skeleton Bash configuration.
-- `install/system.sh`: greetd password login, systemd, Xorg and udev configuration, Firefox ESR enterprise policy, fontconfig and resume hook.
+- `install/system.sh`: greetd password login on Debian tty7 with the packaged _greetd user, systemd, Xorg and udev configuration, Firefox ESR enterprise policy, fontconfig and resume hook.
 - `config/oxwm-patches/`: unchanged four patches from Minarch.
 - `lib/blix-settings/`: existing Python GTK settings application with a replacement test sound.
 - Debian's Firefox ESR and uBlock Origin use Debian security updates. The ESR policy is installed under /etc/firefox-esr/policies; check about:policies after first launch because supported policies may differ by release.
@@ -39,4 +39,4 @@ Alt+Enter opens st; Alt+Space opens Rofi; Alt+D opens dmenu; Alt+F opens Thunar;
 
 Run `./tests/check.sh` for shell lint and unit tests, `./tests/validate-oxwm.sh` with Zig 0.16.0 to validate the real patched source and Lua parser, and `./tests/smoke.sh` from the installed desktop. Check greetd login, dock/undock, audio, clipboard, Wi-Fi/Bluetooth, brightness and suspend/resume on real hardware before relying on this installation. The session deliberately refuses to start if xss-lock cannot obtain a logind sleep inhibitor.
 
-This is an initial implementation of the Debian port, not yet proven by an end-to-end installation on Debian hardware. Report exact installer errors and journal logs. Avoid assuming unsupported hardware behavior is validated.
+The Debian CI workflow checks package resolution, static checks and local builds in a Debian 13 container; actual graphical login, hardware and locking still require an installed system. This is an initial implementation of the Debian port, not yet proven by an end-to-end installation on Debian hardware. Report exact installer errors and journal logs. Avoid assuming unsupported hardware behavior is validated.

@@ -1,0 +1,50 @@
+name: Debian 13 validation
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:13
+    timeout-minutes: 40
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Bootstrap test container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates sudo
+          printf 'APT::Get::Assume-Yes "true";\n' > /etc/apt/apt.conf.d/99debmin-ci
+          printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+          chmod +x /usr/sbin/policy-rc.d
+      - uses: actions/checkout@v4
+      - name: Install native packages
+        shell: bash
+        run: |
+          mapfile -t packages < <(sed 's/#.*//; /^[[:space:]]*$/d' install/packages)
+          apt-get install --no-install-recommends "${packages[@]}"
+          useradd -m -s /bin/bash builder
+          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/debmin-ci
+          chmod 0440 /etc/sudoers.d/debmin-ci
+          chown -R builder:builder .
+      - name: Static checks and isolated unit tests
+        run: sudo -u builder -H bash tests/check.sh
+      - name: Build and install pinned local components
+        if: success() || failure()
+        shell: bash
+        run: |
+          sudo -u builder -H bash -euc '
+            ROOT=$PWD
+            STATE=$HOME/.local/state/debmin-ci
+            source install/common.sh
+            source install/packages.sh
+            install_local_packages
+            oxwm --validate config/oxwm/config.lua
+            codex --version
+            infocmp st-256color >/dev/null
+            ./install.sh --config-only
+            test -x "$HOME/.xinitrc"
+          '

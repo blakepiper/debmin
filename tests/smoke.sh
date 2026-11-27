@@ -61,12 +61,12 @@ if command -v vim >/dev/null; then
   vim -N -u NONE -i NONE -n -es -c 'qa!' </dev/null && pass 'Vim startup' || fail 'Vim startup'
 fi
 if command -v codex >/dev/null; then codex --version && pass 'Codex version' || fail 'Codex version'; fi
-# Repository policy checks distinguish user-owned services from Minarch choices.
-if grep -Eq '^(bluez|bluez-utils|blueman|networkmanager|dhcpcd|iwd|sddm|gdm|lightdm|swaybg)$' "$root/install/packages"; then
-  fail 'Unexpected service package in manifest'
-else
-  pass 'No competing network manager, Bluetooth, display manager, or wallpaper daemon added'
-fi
+# Debian base desktop uses NetworkManager and BlueZ.
+for package in bluez network-manager debmin-local; do
+  [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) == installed ]] && pass "$package installed" || fail "$package missing"
+done
+systemctl is-enabled --quiet bluetooth.service && pass 'bluetooth.service enabled' || fail 'bluetooth.service is not enabled'
+systemctl is-enabled --quiet NetworkManager.service && pass 'NetworkManager enabled' || fail 'NetworkManager is not enabled'
 for unit in NetworkManager systemd-networkd dhcpcd bluetooth display-manager; do
   printf 'Existing %s: ' "$unit"
   systemctl is-enabled "$unit.service" 2>/dev/null || true
