@@ -1,6 +1,6 @@
 [terminal]
-vt = 1
+vt = 7
 
 [default_session]
 command = "/usr/bin/tuigreet --time --greeting Debmin --cmd /usr/bin/startx"
-user = "greeter"
+user = "_greetd"

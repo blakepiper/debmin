@@ -480,8 +480,8 @@ class GreeterSetup(Sandbox):
     def test_greeter_configuration_requires_login_and_starts_x(self):
         config = tomllib.loads((ROOT / "etc/greetd/minarch.toml").read_text())
         self.assertNotIn("initial_session", config)
-        self.assertEqual(config["terminal"]["vt"], 1)
-        self.assertEqual(config["default_session"]["user"], "greeter")
+        self.assertEqual(config["terminal"]["vt"], 7)
+        self.assertEqual(config["default_session"]["user"], "_greetd")
         self.assertIn("--cmd /usr/bin/startx", config["default_session"]["command"])
 
     def test_conflicting_display_manager_is_rejected(self):

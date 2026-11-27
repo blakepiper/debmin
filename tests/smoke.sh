@@ -9,7 +9,7 @@ pass() { printf 'PASS: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
 check_file() { [[ -f $1 ]] && pass "$1" || fail "Missing $1"; }
 (source /etc/os-release; [[ $ID == debian && $VERSION_ID == 13 ]]) && pass Debian || fail 'Debian 13 not detected'
-for executable in Xorg startx greetd tuigreet oxwm st dmenu dmenu_run rofi thunar dunst notify-send firefox-esr vim codex maim slop xclip \
+for executable in Xorg startx /usr/sbin/greetd tuigreet oxwm st dmenu dmenu_run rofi thunar dunst notify-send firefox-esr vim codex maim slop xclip \
   clipmenu clipmenud xss-lock xsecurelock picom gammastep fastfetch xkbcomp wpctl pipewire wireplumber playerctl git rg fd fc-match; do
   command -v "$executable" >/dev/null && pass "$executable" || fail "Missing $executable"
 done

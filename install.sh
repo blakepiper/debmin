@@ -53,19 +53,7 @@ install_packages
 install_local_packages
 install_system
 install_user
-[[ -x $HOME/.xinitrc ]] && grep -Eq '^exec oxwm[[:space:]]* audio for the current user'
-if ! systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service; then
-  printf 'Audio setup could not start the user units. Check systemctl --user status pipewire.socket pipewire-pulse.socket wireplumber.service.\n' >&2
-fi
-log 'Validation'
-oxwm --validate "${XDG_CONFIG_HOME:-$HOME/.config}/oxwm/config.lua"
-codex --version
-dpkg-query -W > "$STATE/packages-installed.txt"
-install_greetd
-printf '\nDebmin installed. Review preserved-file messages above, then reboot if the kernel changed.\n'
-printf 'Reboot to sign in at the Debmin login screen.\n'
-printf 'Run ./tests/smoke.sh after installation.\n'
- "$HOME/.xinitrc" || die 'Existing .xinitrc differs; rerun with --replace-config after review.'
+[[ -x $HOME/.xinitrc ]] && grep -Eq '^exec oxwm[[:space:]]*$' "$HOME/.xinitrc" || die 'Existing .xinitrc differs; rerun with --replace-config after review.'
 log 'Enable PipeWire audio for the current user'
 if ! systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service; then
   printf 'Audio setup could not start the user units. Check systemctl --user status pipewire.socket pipewire-pulse.socket wireplumber.service.\n' >&2
