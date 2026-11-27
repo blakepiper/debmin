@@ -20,7 +20,7 @@ jobs:
           printf 'APT::Get::Assume-Yes "true";\n' > /etc/apt/apt.conf.d/99debmin-ci
           printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
           chmod +x /usr/sbin/policy-rc.d
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install native packages
         shell: bash
         run: |

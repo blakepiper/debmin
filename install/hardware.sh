@@ -16,7 +16,8 @@ hardware_packages() {
     esac
   done
   for device in "$sys_root"/class/power_supply/*; do
-    [[ -r $device/type ]] && [[ $(<"$device/type") == Battery ]] || continue
+    [[ -r $device/type ]] || continue
+    [[ $(<"$device/type") == Battery ]] || continue
     [[ ! -r $device/scope || $(<"$device/scope") != Device ]] || continue
     if ! dpkg-query -W -f='${db:Status-Status}\n' tlp tuned system76-power 2>/dev/null | grep -qx installed; then
       echo power-profiles-daemon

@@ -43,6 +43,7 @@ unzip
 xz-utils
 bash-completion
 build-essential
+gawk
 fontconfig
 pkg-config
 patch
