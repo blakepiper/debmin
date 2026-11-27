@@ -2,7 +2,6 @@
 # pass/fail only report results; the compact check-and-report idiom is intentional.
 # shellcheck disable=SC2015
 set -uo pipefail
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 config=${XDG_CONFIG_HOME:-"$HOME/.config"}
 failures=0
 pass() { printf 'PASS: %s\n' "$*"; }

@@ -53,7 +53,9 @@ install_packages
 install_local_packages
 install_system
 install_user
-[[ -x $HOME/.xinitrc ]] && grep -Eq '^exec oxwm[[:space:]]*$' "$HOME/.xinitrc" || die 'Existing .xinitrc differs; rerun with --replace-config after review.'
+if [[ ! -x $HOME/.xinitrc ]] || ! grep -Eq '^exec oxwm[[:space:]]*$' "$HOME/.xinitrc"; then
+  die 'Existing .xinitrc differs; rerun with --replace-config after review.'
+fi
 log 'Enable PipeWire audio for the current user'
 if ! systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service; then
   printf 'Audio setup could not start the user units. Check systemctl --user status pipewire.socket pipewire-pulse.socket wireplumber.service.\n' >&2

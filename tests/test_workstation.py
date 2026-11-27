@@ -29,9 +29,9 @@ class Sandbox(unittest.TestCase):
         self.home.mkdir()
         self.commands = self.base / "bin"
         self.commands.mkdir()
-        self.env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
+        self.env = dict(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
                         XDG_STATE_HOME=str(self.home / ".local/state"), XDG_RUNTIME_DIR=str(self.base),
-                        PATH=str(self.commands) + ":" + os.environ["PATH"])
+                        PATH=os.pathsep.join((str(self.commands), os.defpath)))
 
     def command(self, name, body):
         path = self.commands / name
@@ -351,19 +351,19 @@ class SavedDisplays(Sandbox):
         available = [self.display("DP-1"), saved_output, self.display("DP-2")]
         restored = core.saved_display(available, saved)
         self.assertEqual({item["name"]: item["x"] for item in restored["outputs"]},
-                         {"HDMI-1": 200, "DP-1": 1480, "DP-2": 3016})
+                         {"HDMI-1": 200, "DP-1": 1480, "DP-2": 2760})
 
-    def test_fresh_session_defaults_to_125_percent_zoom(self):
+    def test_fresh_session_defaults_to_150_percent_zoom(self):
         available = [self.display("HDMI-1"), self.display("DP-1")]
-        with (patch.dict(os.environ, self.env),
+        with (patch.dict(os.environ, self.env, clear=True),
               patch.object(core, "outputs", return_value=available),
               patch.object(core, "command") as command):
             self.assertEqual(core.apply_saved_display(fresh_session=True), 0)
             self.assertEqual(core.apply_saved_display(), 0)
             command.assert_called_once()
             args = command.call_args.args
-            self.assertEqual(args.count("1536x864"), 2)
-            self.assertIn("1536x0", args)
+            self.assertEqual(args.count("1280x720"), 2)
+            self.assertIn("1280x0", args)
 
     def test_saved_mirror_preserves_scale(self):
         available = [self.display("HDMI-1"), self.display("DP-1")]
@@ -377,7 +377,7 @@ class SavedDisplays(Sandbox):
     def test_fresh_x_session_reapplies_cached_layout_on_same_display(self):
         available = [self.display("HDMI-1")]
         saved = core.default_display(available, {"layout": "extend"})
-        with (patch.dict(os.environ, dict(self.env, DISPLAY=":0")),
+        with (patch.dict(os.environ, dict(self.env, DISPLAY=":0"), clear=True),
               patch.object(core, "outputs", return_value=available),
               patch.object(core, "command") as command):
             core.Preferences().update("display", saved)
